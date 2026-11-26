@@ -115,8 +115,7 @@ a{color:inherit;}
 .task-mini.done .ttext{color:var(--text-faint);text-decoration:line-through;}
 .task-mini .tmeta{font-family:var(--font-mono);font-size:10.5px;color:var(--text-faint);margin-top:2px;}
 .task-mini.overdue .tmeta{color:var(--danger);}
-.task-mini .tdel{opacity:0;background:none;border:none;color:var(--text-faint);cursor:pointer;font-size:14px;padding:2px 4px;flex-shrink:0;}
-.task-mini:hover .tdel{opacity:1;}
+.task-mini .tdel{background:none;border:none;color:var(--text-faint);cursor:pointer;font-size:14px;padding:2px 4px;flex-shrink:0;}
 .task-mini .tdel:hover{color:var(--danger);}
 .empty-mini{font-size:12px;color:var(--text-faint);padding:4px 9px 10px;line-height:1.5;}
 
@@ -261,6 +260,11 @@ a{color:inherit;}
   opacity:0;transition:all .2s ease;z-index:80;pointer-events:none;
 }
 #toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
+#toast.has-action{pointer-events:auto;display:flex;align-items:center;gap:14px;}
+#toast .toast-action{background:none;border:none;color:var(--accent);font-weight:700;font-size:13px;cursor:pointer;padding:2px 0;}
+.history-note{font-size:12px;color:var(--text-faint);margin:0 0 12px;line-height:1.5;}
+.import-text{font-size:13.5px;color:var(--text-dim);margin:0 0 16px;line-height:1.5;}
+.import-actions{display:flex;flex-direction:column;gap:8px;}
 
 #mobileMenuBtn{
   display:none;position:fixed;top:calc(14px + env(safe-area-inset-top));left:14px;z-index:45;width:38px;height:38px;border-radius:9px;
@@ -313,7 +317,7 @@ body.sidebar-open #mobileMenuBtn{display:none;}
       </div>
     </div>
     <div class="sidebar-footer">
-      <div class="save-note"><span class="dot"></span> Sauvegardé sur cet appareil</div>
+      <div class="save-note" id="saveNote"><span class="dot" id="saveDot"></span> <span id="saveText">Sauvegardé sur cet appareil</span></div>
       <button class="footer-btn" style="width:100%;margin-bottom:8px" onclick="openHistoryModal()">🕘 Historique</button>
       <div class="footer-row">
         <button class="footer-btn" onclick="exportData()">⭳ Export</button>
@@ -364,7 +368,26 @@ body.sidebar-open #mobileMenuBtn{display:none;}
       <button class="modal-close" onclick="closeModal('historyModalOverlay')">✕</button>
     </div>
     <div class="modal-body">
+      <p class="history-note">Les tâches terminées sont supprimées automatiquement 30 jours après avoir été cochées. Décoche une tâche pour la remettre dans tes listes.</p>
       <div class="day-tasklist" id="historyTaskList"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Import modal -->
+<div class="modal-overlay" id="importModalOverlay">
+  <div class="modal">
+    <div class="modal-head">
+      <h2>Importer</h2>
+      <button class="modal-close" onclick="cancelImport()">✕</button>
+    </div>
+    <div class="modal-body">
+      <p class="import-text" id="importText"></p>
+      <div class="import-actions">
+        <button class="btn btn-primary" onclick="confirmImport('merge')">Fusionner avec mes tâches</button>
+        <button class="btn btn-danger" onclick="confirmImport('replace')">Remplacer toutes mes tâches</button>
+        <button class="btn btn-ghost" onclick="cancelImport()">Annuler</button>
+      </div>
     </div>
   </div>
 </div>
@@ -416,27 +439,73 @@ let currentDayModalDate = null;
 let editingTaskId = null;
 let draggedTaskId = null;
 
+const HISTORY_DAYS = 30; // les tâches terminées sont supprimées 30 jours après avoir été cochées
+let startupMessage = null;
+
+function uid(){ return 't' + Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
+
+/* Remet une tâche au bon format (anciennes sauvegardes, fichiers importés) */
+function normalizeTask(t){
+  if(!t || typeof t !== 'object') return null;
+  const title = t.title !== undefined ? t.title : (t.text || '');
+  const out = {
+    id: (typeof t.id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(t.id)) ? t.id : uid(),
+    title: String(title == null ? '' : title),
+    note: String(t.note == null ? '' : t.note),
+    date: (typeof t.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(t.date)) ? t.date : null,
+    time: (typeof t.time === 'string' && /^\d{2}:\d{2}$/.test(t.time)) ? t.time : null,
+    done: !!t.done,
+    createdAt: Number(t.createdAt) || Date.now()
+  };
+  if(out.done) out.doneAt = Number(t.doneAt) || Date.now(); // anciennes tâches faites : le délai de 30 jours démarre maintenant
+  return out;
+}
+function normalizeList(list){
+  const seen = new Set();
+  const out = [];
+  list.forEach(raw => {
+    const t = normalizeTask(raw);
+    if(!t) return;
+    if(seen.has(t.id)) t.id = uid();
+    seen.add(t.id);
+    out.push(t);
+  });
+  return out;
+}
+
 function loadTasks(){
+  let raw = null;
+  try{ raw = localStorage.getItem(STORAGE_KEY); }catch(e){ startupMessage = 'Stockage inaccessible sur cet appareil'; return []; }
+  if(!raw) return [];
   try{
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if(!raw) return [];
     const parsed = JSON.parse(raw);
-    const list = Array.isArray(parsed.tasks) ? parsed.tasks : [];
-    // migration : anciennes tâches stockées avec un seul champ "text"
-    list.forEach(t => {
-      if(t.title === undefined){
-        t.title = t.text || '';
-        t.note = t.note || '';
-        delete t.text;
-      }
-    });
-    return list;
-  }catch(e){ return []; }
+    if(!parsed || !Array.isArray(parsed.tasks)) throw new Error('format');
+    return normalizeList(parsed.tasks);
+  }catch(e){
+    // données illisibles : on les met de côté au lieu de les écraser
+    try{ localStorage.setItem(STORAGE_KEY + ':illisible:' + Date.now(), raw); }catch(e2){}
+    startupMessage = 'Sauvegarde illisible : une copie a été mise de côté';
+    return [];
+  }
 }
 function saveTasks(){
-  localStorage.setItem(STORAGE_KEY, JSON.stringify({ version:1, tasks }));
+  let ok = true;
+  try{ localStorage.setItem(STORAGE_KEY, JSON.stringify({ version:1, tasks })); }
+  catch(e){ ok = false; }
+  const txt = document.getElementById('saveText'), dot = document.getElementById('saveDot');
+  if(txt){ txt.textContent = ok ? 'Sauvegardé sur cet appareil' : 'Échec de la sauvegarde — fais un export'; }
+  if(dot){ dot.style.background = ok ? '' : 'var(--danger)'; }
+  if(!ok) showToast('Échec de la sauvegarde sur cet appareil');
+  return ok;
 }
-function uid(){ return 't' + Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
+
+/* Supprime les tâches terminées depuis plus de 30 jours */
+function purgeOldDone(){
+  const limit = Date.now() - HISTORY_DAYS*24*3600*1000;
+  const before = tasks.length;
+  tasks = tasks.filter(t => !(t.done && t.doneAt && t.doneAt < limit));
+  return before - tasks.length;
+}
 
 /* ============================= DATE HELPERS ============================= */
 const WEEKDAYS = ['Lun','Mar','Mer','Jeu','Ven','Sam','Dim'];
@@ -468,10 +537,11 @@ function isOverdue(t){
 /* ============================= RENDER: SIDEBAR ============================= */
 function renderSidebar(){
   const overdue = tasks.filter(isOverdue).sort((a,b)=>a.date.localeCompare(b.date));
-  const today = tasksForDate(todayISO());
+  // les tâches terminées ne vont que dans l'Historique
+  const today = tasksForDate(todayISO()).filter(t => !t.done);
   const upcoming = tasks.filter(t => t.date && t.date > todayISO() && !t.done)
     .sort((a,b)=> a.date.localeCompare(b.date) || (a.time||'99:99').localeCompare(b.time||'99:99'));
-  const noDate = tasks.filter(t => !t.date).sort((a,b)=> (a.done?1:0)-(b.done?1:0));
+  const noDate = tasks.filter(t => !t.date && !t.done).sort((a,b)=> (a.createdAt||0)-(b.createdAt||0));
 
   document.getElementById('cntOverdue').textContent = overdue.length;
   document.getElementById('cntToday').textContent = today.length;
@@ -555,7 +625,6 @@ function buildMonthGrid(){
         <div class="dots-row">${dots}</div>
         ${more}
       </div>`;
-    if(i === 41) break;
   }
   html += `</div>`;
   return html;
@@ -591,6 +660,8 @@ function taskMiniHtml(t, opts){
   let meta = '';
   if(opts.showDate && t.date) meta = formatShortDate(parseISO(t.date)) + (t.time? ' · '+t.time : '');
   else if(t.time) meta = t.time;
+  if(opts.showDoneAt && t.doneAt) meta = (meta ? meta + ' · ' : '') + 'fait le ' + formatShortDate(new Date(t.doneAt));
+  meta = escapeHtml(meta);
   const hasNote = t.note && t.note.trim().length > 0;
   return `
     <div class="task-mini ${t.done?'done':''} ${isOverdue(t)?'overdue':''}" draggable="true" ondragstart="onDragStart(event,'${t.id}')" onclick="if(event.target.className.indexOf('tdel')<0) openTaskModal(null,'${t.id}')">
@@ -605,7 +676,10 @@ function taskMiniHtml(t, opts){
 
 /* ============================= NAVIGATION ============================= */
 function navigate(delta){
-  cursorDate = view === 'month' ? addMonths(cursorDate, delta) : addDays(cursorDate, delta*7);
+  // en vue mois on part du 1er, sinon le 31 janvier + 1 mois donnerait le 3 mars
+  cursorDate = view === 'month'
+    ? new Date(cursorDate.getFullYear(), cursorDate.getMonth() + delta, 1)
+    : addDays(cursorDate, delta*7);
   renderCalendar();
 }
 function goToday(){ cursorDate = new Date(); renderCalendar(); }
@@ -616,13 +690,28 @@ function toggleTask(id){
   const t = tasks.find(x=>x.id===id);
   if(!t) return;
   t.done = !t.done;
+  if(t.done) t.doneAt = Date.now(); else delete t.doneAt;
   saveTasks(); renderAll();
-  refreshHistoryIfOpen();
+  refreshOpenModals();
+  if(t.done) showToast('Terminée → Historique', 'Annuler', () => toggleTask(id));
 }
 function removeTask(id){
-  tasks = tasks.filter(x=>x.id!==id);
+  const idx = tasks.findIndex(x=>x.id===id);
+  if(idx < 0) return;
+  const removed = tasks[idx];
+  tasks.splice(idx, 1);
   saveTasks(); renderAll();
+  refreshOpenModals();
+  showToast('Tâche supprimée', 'Annuler', () => {
+    if(tasks.some(x=>x.id===removed.id)) return;
+    tasks.splice(Math.min(idx, tasks.length), 0, removed);
+    saveTasks(); renderAll(); refreshOpenModals();
+    showToast('Tâche rétablie');
+  });
+}
+function refreshOpenModals(){
   refreshHistoryIfOpen();
+  if(currentDayModalDate && document.getElementById('dayModalOverlay').classList.contains('open')) openDayModal(currentDayModalDate);
 }
 
 /* ============================= DRAG & DROP ============================= */
@@ -677,10 +766,10 @@ function openDayModal(iso){
 }
 
 function openHistoryModal(){
-  const done = tasks.filter(t => t.done).sort((a,b) => (b.date||'').localeCompare(a.date||''));
+  const done = tasks.filter(t => t.done).sort((a,b) => (b.doneAt||0) - (a.doneAt||0));
   const el = document.getElementById('historyTaskList');
   el.innerHTML = done.length
-    ? done.map(t => taskMiniHtml(t, { showDate:true })).join('')
+    ? done.map(t => taskMiniHtml(t, { showDate:true, showDoneAt:true })).join('')
     : '<div class="day-empty">Aucune tâche terminée pour le moment. Coche une tâche pour qu\'elle atterrisse ici.</div>';
   openModal('historyModalOverlay');
 }
@@ -697,6 +786,7 @@ function openTaskModal(prefillDate, taskId){
 
   if(isEdit){
     const t = tasks.find(x=>x.id===taskId);
+    if(!t) return;
     document.getElementById('fTitle').value = t.title;
     document.getElementById('fNote').value = t.note || '';
     document.getElementById('fDate').value = t.date || '';
@@ -721,6 +811,7 @@ function saveTaskFromModal(){
 
   if(editingTaskId){
     const t = tasks.find(x=>x.id===editingTaskId);
+    if(!t){ closeModal('taskModalOverlay'); return; }
     t.title = title; t.note = note; t.date = date; t.time = time;
   } else {
     tasks.push({ id: uid(), title, note, date, time, done:false, createdAt: Date.now() });
@@ -733,19 +824,26 @@ function saveTaskFromModal(){
 
 function deleteCurrentTask(){
   if(!editingTaskId) return;
-  removeTask(editingTaskId);
   closeModal('taskModalOverlay');
-  showToast('Tâche supprimée');
+  removeTask(editingTaskId);
 }
 
 /* ============================= TOAST ============================= */
 let toastTimer = null;
-function showToast(msg){
+function showToast(msg, actionLabel, actionFn){
   const el = document.getElementById('toast');
   el.textContent = msg;
+  el.classList.toggle('has-action', !!actionLabel);
+  if(actionLabel){
+    const b = document.createElement('button');
+    b.className = 'toast-action';
+    b.textContent = actionLabel;
+    b.onclick = () => { el.classList.remove('show','has-action'); clearTimeout(toastTimer); actionFn(); };
+    el.appendChild(b);
+  }
   el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(()=>el.classList.remove('show'), 2000);
+  toastTimer = setTimeout(()=>el.classList.remove('show','has-action'), actionLabel ? 5000 : 2000);
 }
 
 /* ============================= EXPORT / IMPORT ============================= */
@@ -757,69 +855,102 @@ function exportData(){
   a.href = url;
   a.download = `agenda_sauvegarde_${todayISO()}.json`;
   document.body.appendChild(a); a.click(); document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 10000); // Safari a besoin du lien encore un moment
   showToast('Sauvegarde exportée');
 }
 
+let pendingImport = null;
 async function importData(file){
   if(!file) return;
   try{
     const text = await file.text();
     const payload = JSON.parse(text);
     if(!payload || !Array.isArray(payload.tasks)) throw new Error('format invalide');
-    payload.tasks.forEach(t => {
-      if(t.title === undefined){ t.title = t.text || ''; t.note = t.note || ''; delete t.text; }
-    });
-    const merge = confirm(`Importer ${payload.tasks.length} tâche(s) ?\nOK = fusionner avec l'existant\nAnnuler = remplacer tout`);
-    if(merge){
-      const existingIds = new Set(tasks.map(t=>t.id));
-      payload.tasks.forEach(t => { if(!existingIds.has(t.id)) tasks.push(t); });
-    } else {
-      tasks = payload.tasks;
-    }
-    saveTasks();
-    renderAll();
-    showToast('Import terminé');
+    pendingImport = normalizeList(payload.tasks);
+    document.getElementById('importText').textContent =
+      `Le fichier contient ${pendingImport.length} tâche${pendingImport.length>1?'s':''}. Tu en as ${tasks.length} actuellement.`;
+    openModal('importModalOverlay');
   }catch(e){
+    pendingImport = null;
     showToast("Échec de l'import : fichier invalide");
   }
   document.getElementById('importFile').value = '';
 }
+function confirmImport(mode){
+  if(!pendingImport){ closeModal('importModalOverlay'); return; }
+  if(mode === 'merge'){
+    const existingIds = new Set(tasks.map(t=>t.id));
+    pendingImport.forEach(t => { if(!existingIds.has(t.id)) tasks.push(t); });
+  } else if(mode === 'replace'){
+    tasks = pendingImport;
+  }
+  pendingImport = null;
+  purgeOldDone();
+  saveTasks();
+  closeModal('importModalOverlay');
+  renderAll();
+  showToast('Import terminé');
+}
+function cancelImport(){
+  pendingImport = null;
+  closeModal('importModalOverlay');
+  showToast('Import annulé, rien n\'a changé');
+}
 
 /* ============================= INIT ============================= */
+let renderedDay = null;
 function renderAll(){
+  renderedDay = todayISO();
   renderSidebar();
   renderCalendar();
 }
 function init(){
   tasks = loadTasks();
+  // réenregistre au format à jour (ex. date "doneAt" ajoutée aux anciennes tâches faites) et purge l'historique
+  if(!startupMessage && tasks.length){ purgeOldDone(); saveTasks(); }
   renderAll();
+  if(startupMessage) showToast(startupMessage);
 }
 init();
+
+/* Au retour dans l'appli, ou au passage de minuit : on remet tout à jour */
+function refreshForNewDay(){
+  if(purgeOldDone() > 0) saveTasks();
+  renderAll();
+  refreshOpenModals();
+}
+setInterval(() => { if(todayISO() !== renderedDay) refreshForNewDay(); }, 60000);
 
 /* Blocage du zoom (pincement + double-tap), notamment pour iOS Safari qui ignore souvent le viewport */
 document.addEventListener('gesturestart', e => e.preventDefault());
 document.addEventListener('gesturechange', e => e.preventDefault());
 document.addEventListener('gestureend', e => e.preventDefault());
 document.addEventListener('touchmove', e => { if(e.touches.length > 1) e.preventDefault(); }, { passive:false });
+// double-tap : bloqué seulement hors boutons et zones cliquables, pour ne pas avaler un 2e toucher rapide
 let lastTouchEnd = 0;
+const TAP_TARGETS = 'button,input,textarea,select,label,a,.chk,.task-mini,.month-cell,.wchead,.side-section h3';
 document.addEventListener('touchend', e => {
   const now = Date.now();
-  if(now - lastTouchEnd <= 300) e.preventDefault();
+  const onTarget = e.target && e.target.closest && e.target.closest(TAP_TARGETS);
+  if(!onTarget && now - lastTouchEnd <= 300) e.preventDefault();
   lastTouchEnd = now;
 }, false);
 
 document.addEventListener('visibilitychange', () => {
-  if(document.visibilityState === 'visible') collapseAllSections();
+  if(document.visibilityState === 'visible'){ collapseAllSections(); refreshForNewDay(); }
 });
-window.addEventListener('pageshow', () => collapseAllSections());
+window.addEventListener('pageshow', () => { collapseAllSections(); refreshForNewDay(); });
 
 document.addEventListener('keydown', (e) => {
-  if(e.key === 'Escape'){ closeModal('taskModalOverlay'); closeModal('dayModalOverlay'); closeModal('historyModalOverlay'); }
+  if(e.key === 'Escape'){
+    closeModal('taskModalOverlay'); closeModal('dayModalOverlay'); closeModal('historyModalOverlay');
+    if(document.getElementById('importModalOverlay').classList.contains('open')) cancelImport();
+  }
 });
 document.getElementById('dayModalOverlay').addEventListener('click', e => { if(e.target.id==='dayModalOverlay') closeModal('dayModalOverlay'); });
 document.getElementById('taskModalOverlay').addEventListener('click', e => { if(e.target.id==='taskModalOverlay') closeModal('taskModalOverlay'); });
 document.getElementById('historyModalOverlay').addEventListener('click', e => { if(e.target.id==='historyModalOverlay') closeModal('historyModalOverlay'); });
+document.getElementById('importModalOverlay').addEventListener('click', e => { if(e.target.id==='importModalOverlay') cancelImport(); });
 </script>
 </body>
 </html>
